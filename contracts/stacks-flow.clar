@@ -298,3 +298,93 @@
           total-capacity: u0,
         })
       )
+
+      (print {
+        action: "cooperative-settlement-executed",
+        channel-id: channel-id,
+        final-balances: {
+          initiator: final-initiator-balance,
+          counterparty: final-counterparty-balance,
+        },
+      })
+
+      (ok true)
+    )
+  )
+)
+
+;;                      ADVERSARIAL DISPUTE RESOLUTION
+
+(define-public (initiate-forced-settlement
+    (channel-id (buff 32))
+    (counterparty principal)
+    (claimed-initiator-balance uint)
+    (claimed-counterparty-balance uint)
+    (state-signature (buff 65))
+  )
+  (let (
+      (channel-state (unwrap!
+        (map-get? stacks-flow-channels {
+          channel-id: channel-id,
+          initiator: tx-sender,
+          counterparty: counterparty,
+        })
+        ERR-NONEXISTENT-CHANNEL
+      ))
+      (total-channel-value (get total-capacity channel-state))
+    )
+    ;; Enhanced Input Validation
+    (asserts! (validate-channel-identifier channel-id) ERR-MALFORMED-PARAMETERS)
+    (asserts! (validate-principal counterparty) ERR-INVALID-PRINCIPAL)
+    (asserts! (validate-bitcoin-signature state-signature) ERR-MALFORMED-PARAMETERS)
+    (asserts! (not (is-eq tx-sender counterparty)) ERR-MALFORMED-PARAMETERS)
+    
+    ;; Enhanced balance validation
+    (asserts! (validate-balance-conservation 
+                claimed-initiator-balance 
+                claimed-counterparty-balance 
+                total-channel-value) 
+              ERR-INADEQUATE-BALANCE)
+
+    ;; Channel Integrity Checks
+    (asserts! (get channel-active channel-state) ERR-CHANNEL-TERMINATED)
+
+    ;; Generate state commitment hash AFTER validation
+    (let ((state-commitment (concat
+            (concat channel-id (serialize-uint-to-buffer claimed-initiator-balance))
+            (serialize-uint-to-buffer claimed-counterparty-balance)
+          )))
+      
+      (asserts!
+        (authenticate-channel-signature state-commitment state-signature tx-sender)
+        ERR-CRYPTOGRAPHIC-FAILURE
+      )
+
+      ;; Initiate Bitcoin-Synchronized Dispute Period (144 blocks = 24 hours)
+      ;; This provides counterparty opportunity to challenge fraudulent state claims
+      (map-set stacks-flow-channels {
+        channel-id: channel-id,
+        initiator: tx-sender,
+        counterparty: counterparty,
+      }
+        (merge channel-state {
+          settlement-height: (+ stacks-block-height u144),
+          initiator-balance: claimed-initiator-balance,
+          counterparty-balance: claimed-counterparty-balance,
+        })
+      )
+
+      (print {
+        action: "dispute-period-initiated",
+        channel-id: channel-id,
+        settlement-height: (+ stacks-block-height u144),
+        claimed-balances: {
+          initiator: claimed-initiator-balance,
+          counterparty: claimed-counterparty-balance,
+        },
+      })
+
+      (ok true)
+    )
+  )
+)
