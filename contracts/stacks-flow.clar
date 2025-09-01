@@ -388,3 +388,105 @@
     )
   )
 )
+
+(define-public (finalize-disputed-settlement
+    (channel-id (buff 32))
+    (counterparty principal)
+  )
+  (let (
+      (channel-state (unwrap!
+        (map-get? stacks-flow-channels {
+          channel-id: channel-id,
+          initiator: tx-sender,
+          counterparty: counterparty,
+        })
+        ERR-NONEXISTENT-CHANNEL
+      ))
+      (final-initiator-amount (get initiator-balance channel-state))
+      (final-counterparty-amount (get counterparty-balance channel-state))
+    )
+    ;; Enhanced Precondition Validation
+    (asserts! (validate-channel-identifier channel-id) ERR-MALFORMED-PARAMETERS)
+    (asserts! (validate-principal counterparty) ERR-INVALID-PRINCIPAL)
+    (asserts! (not (is-eq tx-sender counterparty)) ERR-MALFORMED-PARAMETERS)
+
+    ;; Time-Lock Verification - Ensures dispute period has elapsed
+    (asserts! (>= stacks-block-height (get settlement-height channel-state))
+      ERR-PREMATURE-SETTLEMENT
+    )
+
+    ;; Execute Final Settlement Distribution
+    (try! (as-contract (stx-transfer? final-initiator-amount tx-sender tx-sender)))
+    (try! (as-contract (stx-transfer? final-counterparty-amount tx-sender counterparty)))
+
+    ;; Archive Channel State - Permanent closure
+    (map-set stacks-flow-channels {
+      channel-id: channel-id,
+      initiator: tx-sender,
+      counterparty: counterparty,
+    }
+      (merge channel-state {
+        channel-active: false,
+        initiator-balance: u0,
+        counterparty-balance: u0,
+        total-capacity: u0,
+      })
+    )
+
+    (print {
+      action: "settlement-finalized",
+       channel-id: channel-id,
+      distributed-amounts: {
+        initiator: final-initiator-amount,
+        counterparty: final-counterparty-amount,
+      },
+    })
+
+    (ok true)
+  )
+)
+
+;;                      LIGHTNING NETWORK INTEGRATION API
+
+(define-read-only (query-channel-state
+    (channel-id (buff 32))
+    (initiator principal)
+    (counterparty principal)
+  )
+  ;; Add input validation for read-only function
+  (if (and 
+        (validate-channel-identifier channel-id)
+        (validate-principal initiator)
+        (validate-principal counterparty)
+        (not (is-eq initiator counterparty)))
+    (map-get? stacks-flow-channels {
+      channel-id: channel-id,
+      initiator: initiator,
+      counterparty: counterparty,
+    })
+    none
+  )
+)
+
+;; EMERGENCY RECOVERY PROTOCOL
+
+(define-public (execute-emergency-recovery)
+  (begin
+    ;; Administrative Authorization Required
+    (asserts! (is-eq tx-sender PROTOCOL-ADMIN) ERR-UNAUTHORIZED-ACCESS)
+
+    ;; Transfer all contract-held funds to protocol administrator
+    ;; This function serves as a circuit breaker for unforeseen vulnerabilities
+    (try! (stx-transfer? (stx-get-balance (as-contract tx-sender))
+      (as-contract tx-sender) PROTOCOL-ADMIN
+    ))
+
+    (print {
+      action: "emergency-recovery-executed",
+      admin: PROTOCOL-ADMIN,
+      timestamp: stacks-block-height,
+    })
+
+    (ok true)
+  )
+)
