@@ -93,3 +93,108 @@
     state-nonce: uint, ;; Monotonic counter preventing replay attacks
   }
 )
+
+;;   UTILITY FUNCTIONS
+
+(define-private (serialize-uint-to-buffer (value uint))
+  (unwrap-panic (to-consensus-buff? value))
+)
+
+;; CHANNEL LIFECYCLE MANAGEMENT
+
+(define-public (establish-payment-channel
+    (channel-id (buff 32))
+    (counterparty principal)
+    (initial-capacity uint)
+  )
+  (begin
+    ;; Enhanced Input Validation Layer
+    (asserts! (validate-channel-identifier channel-id) ERR-MALFORMED-PARAMETERS)
+    (asserts! (validate-economic-threshold initial-capacity) ERR-MALFORMED-PARAMETERS)
+    (asserts! (validate-balance-amount initial-capacity) ERR-BALANCE-OVERFLOW)
+    (asserts! (validate-principal counterparty) ERR-INVALID-PRINCIPAL)
+    (asserts! (not (is-eq tx-sender counterparty)) ERR-MALFORMED-PARAMETERS)
+
+    ;; Uniqueness Constraint Enforcement
+    (asserts!
+      (is-none (map-get? stacks-flow-channels {
+        channel-id: channel-id,
+        initiator: tx-sender,
+        counterparty: counterparty,
+      }))
+      ERR-DUPLICATE-CHANNEL
+    )
+
+    ;; Atomic Fund Escrow - STX locked in contract-controlled address
+    (try! (stx-transfer? initial-capacity tx-sender (as-contract tx-sender)))
+
+    ;; State Initialization with Bitcoin-Compatible Parameters
+    (map-set stacks-flow-channels {
+      channel-id: channel-id,
+      initiator: tx-sender,
+      counterparty: counterparty,
+    } {
+      total-capacity: initial-capacity,
+      initiator-balance: initial-capacity,
+      counterparty-balance: u0,
+      channel-active: true,
+      settlement-height: u0,
+      state-nonce: u0,
+    })
+
+    (print {
+      action: "channel-established",
+      channel-id: channel-id,
+      capacity: initial-capacity,
+      participants: {
+        initiator: tx-sender,
+        counterparty: counterparty,
+      },
+    })
+
+    (ok true)
+  )
+)
+
+(define-public (augment-channel-liquidity
+    (channel-id (buff 32))
+    (counterparty principal)
+    (additional-capacity uint)
+  )
+  (let ((current-state (unwrap!
+      (map-get? stacks-flow-channels {
+        channel-id: channel-id,
+        initiator: tx-sender,
+        counterparty: counterparty,
+      })
+      ERR-NONEXISTENT-CHANNEL
+    )))
+    ;; Enhanced Input Validation
+    (asserts! (validate-channel-identifier channel-id) ERR-MALFORMED-PARAMETERS)
+    (asserts! (validate-economic-threshold additional-capacity) ERR-MALFORMED-PARAMETERS)
+    (asserts! (validate-balance-amount additional-capacity) ERR-BALANCE-OVERFLOW)
+    (asserts! (validate-principal counterparty) ERR-INVALID-PRINCIPAL)
+    (asserts! (not (is-eq tx-sender counterparty)) ERR-MALFORMED-PARAMETERS)
+
+    ;; Check for overflow in new total capacity
+    (let ((new-total-capacity (+ (get total-capacity current-state) additional-capacity)))
+      (asserts! (<= new-total-capacity MAX-BALANCE) ERR-BALANCE-OVERFLOW)
+      (asserts! (>= new-total-capacity (get total-capacity current-state)) ERR-BALANCE-OVERFLOW)
+
+      ;; Channel Operational Status Verification
+      (asserts! (get channel-active current-state) ERR-CHANNEL-TERMINATED)
+
+      ;; Execute Atomic Capacity Extension
+      (try! (stx-transfer? additional-capacity tx-sender (as-contract tx-sender)))
+
+      ;; Update Channel State with Enhanced Capacity
+      (map-set stacks-flow-channels {
+        channel-id: channel-id,
+        initiator: tx-sender,
+        counterparty: counterparty,
+      }
+        (merge current-state {
+          total-capacity: new-total-capacity,
+          initiator-balance: (+ (get initiator-balance current-state) additional-capacity),
+        })
+      )
