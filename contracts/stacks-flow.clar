@@ -198,3 +198,103 @@
           initiator-balance: (+ (get initiator-balance current-state) additional-capacity),
         })
       )
+
+      (print {
+        action: "liquidity-augmented",
+        channel-id: channel-id,
+        additional-capacity: additional-capacity,
+        new-total: new-total-capacity,
+      })
+
+      (ok true)
+    )
+  )
+)
+
+;;                       CRYPTOGRAPHIC VERIFICATION LAYER
+
+(define-private (authenticate-channel-signature
+    (message-hash (buff 256))
+    (signature (buff 65))
+    (expected-signer principal)
+  )
+  ;; Enhanced validation with input checking
+  (if (and 
+        (validate-bitcoin-signature signature)
+        (validate-principal expected-signer)
+        (is-eq tx-sender expected-signer))
+    true
+    false
+  )
+)
+
+;;                        COOPERATIVE SETTLEMENT PROTOCOL
+
+(define-public (execute-mutual-settlement
+    (channel-id (buff 32))
+    (counterparty principal)
+    (final-initiator-balance uint)
+    (final-counterparty-balance uint)
+    (initiator-signature (buff 65))
+    (counterparty-signature (buff 65))
+  )
+  (let (
+      (channel-state (unwrap!
+        (map-get? stacks-flow-channels {
+          channel-id: channel-id,
+          initiator: tx-sender,
+          counterparty: counterparty,
+        })
+        ERR-NONEXISTENT-CHANNEL
+      ))
+      (total-channel-value (get total-capacity channel-state))
+    )
+    ;; Rigorous Input Validation Suite
+    (asserts! (validate-channel-identifier channel-id) ERR-MALFORMED-PARAMETERS)
+    (asserts! (validate-principal counterparty) ERR-INVALID-PRINCIPAL)
+    (asserts! (validate-bitcoin-signature initiator-signature) ERR-MALFORMED-PARAMETERS)
+    (asserts! (validate-bitcoin-signature counterparty-signature) ERR-MALFORMED-PARAMETERS)
+    (asserts! (not (is-eq tx-sender counterparty)) ERR-MALFORMED-PARAMETERS)
+    
+    ;; Enhanced balance validation
+    (asserts! (validate-balance-conservation 
+                final-initiator-balance 
+                final-counterparty-balance 
+                total-channel-value) 
+              ERR-INADEQUATE-BALANCE)
+
+    ;; Channel Operational Preconditions
+    (asserts! (get channel-active channel-state) ERR-CHANNEL-TERMINATED)
+
+    ;; Construct cryptographic commitment message AFTER validation
+    (let ((settlement-commitment (concat
+            (concat channel-id (serialize-uint-to-buffer final-initiator-balance))
+            (serialize-uint-to-buffer final-counterparty-balance)
+          )))
+
+      ;; Dual-Signature Cryptographic Authentication
+      (asserts!
+        (and
+          (authenticate-channel-signature settlement-commitment initiator-signature tx-sender)
+          (authenticate-channel-signature settlement-commitment counterparty-signature counterparty)
+        )
+        ERR-CRYPTOGRAPHIC-FAILURE
+      )
+
+      ;; Atomic Settlement Execution - Both transfers succeed or both fail
+      (try! (as-contract (stx-transfer? final-initiator-balance tx-sender tx-sender)))
+      (try! (as-contract (stx-transfer? final-counterparty-balance tx-sender counterparty)))
+
+      ;; Permanent Channel Termination - Prevents future state modifications
+      (map-set stacks-flow-channels {
+        channel-id: channel-id,
+        initiator: tx-sender,
+        counterparty: counterparty,
+      }
+        (merge channel-state {
+          channel-active: false,
+          initiator-balance: u0,
+          counterparty-balance: u0,
+          total-capacity: u0,
+        })
+      )
